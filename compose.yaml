@@ -1,0 +1,30 @@
+# docker compose up -d --build
+# No port is published: the only way in is the Cloudflare Tunnel.
+services:
+  downloader:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./secrets:/run/secrets:ro   # cookies.txt goes here (optional)
+    tmpfs:
+      - /tmp:size=512m
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 1g
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
+    depends_on: [downloader]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

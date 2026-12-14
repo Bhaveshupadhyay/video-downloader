@@ -1,0 +1,26 @@
+[project]
+name = "video-downloader"
+version = "0.1.0"
+description = "Downloads a public video with yt-dlp, behind a small authenticated HTTP API"
+authors = [
+    { name = "Bhaveshupadhyay", email = "bhaveshupadhyay929@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168.0",
+    "uvicorn[standard]>=0.56.0",
+    "yt-dlp>=2026.12.12",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
