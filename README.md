@@ -10,7 +10,7 @@ The API below is the only thing callers may rely on. A breaking change gets a ne
 
 ### `GET /health`
 
-No auth. `200 {"ok": true, "yt_dlp": "2026.12.12", "cookies": true}`. `cookies` says whether a cookies file is in place.
+No auth. `200 {"ok": true, "yt_dlp": "2026.12.12", "cookies": "ok"}`. `cookies` is `ok`, `missing`, or `unreadable` (the container's user, uid 10001, can't read it: see Cookies below).
 
 ### `POST /v1/fetch`
 
@@ -39,7 +39,7 @@ Content-Type: application/json
 | 502 | `download_failed` | yes | any other yt-dlp failure |
 | 500 | `internal` | yes | bug in this service (see the logs) |
 
-`retryable: true` means the same request may work later. `false` means it won't.
+`retryable: true` means the same request may work later. `false` means it won't. `detail` is always the service's own text: yt-dlp's output never goes back to the caller, because it can quote the cookies file. A redacted copy goes to the server log (`ytdlp` field).
 
 ## How it stays safe
 
@@ -62,7 +62,8 @@ Any Linux VPS with Docker works (Ubuntu 24.04 shown).
 2. **Get the code**
    ```bash
    git clone <this repo> ~/video-downloader && cd ~/video-downloader
-   cp .env.example .env && mkdir -p secrets && chmod 700 secrets
+   cp .env.example .env && mkdir -p secrets
+   sudo chown 10001:10001 secrets && sudo chmod 700 secrets   # the container runs as uid 10001
    ```
 3. **Set the token.** Put the output of `openssl rand -hex 32` in `.env` as `DOWNLOADER_TOKEN`. The same value goes into AutoDM as its `DOWNLOADER_TOKEN` secret.
 4. **Create the tunnel.** In the Cloudflare dashboard, go to Zero Trust → Networks → Tunnels → Create a tunnel (Cloudflared). Copy the token from the Docker command it shows into `.env` as `TUNNEL_TOKEN`. Under **Public hostname**, add `dl.<your-domain>` → `HTTP` → `downloader:8000`.
@@ -85,7 +86,11 @@ From a server IP, Instagram often answers "login required". yt-dlp then needs th
 
 - **Use a spare Instagram account, never your main one.** Automated downloading is against Instagram's terms, and the account whose cookies you use is the one that can get flagged.
 - Log in to that account in a private browser window. Export the cookies for `instagram.com` in Netscape format, for example with the "Get cookies.txt LOCALLY" extension, then close the window without logging out.
-- Copy the file to the server as `secrets/cookies.txt` and run `chmod 600 secrets/cookies.txt`. It's read on every request, so you don't need a restart.
+- Copy the file to the server, then install it so only the container's user (uid 10001) can read it. It's read on every request, so you don't need a restart:
+  ```bash
+  sudo install -o 10001 -g 10001 -m 600 cookies.txt secrets/cookies.txt && rm cookies.txt
+  ```
+  Use the same command for every refresh. A plain `cp` leaves the file owned by you, and the container can't read it. `curl https://dl.<your-domain>/health` should then show `"cookies": "ok"`.
 - Cookies expire after a few weeks to months. When AutoDM alerts `login_required`, export them again.
 
 ## Day to day

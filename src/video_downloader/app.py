@@ -42,7 +42,7 @@ def create_app(cfg: Config | None = None, fetcher: Fetcher = fetch_video) -> Fas
 
     @app.get("/health")
     async def health() -> dict:
-        return {"ok": True, "yt_dlp": YT_DLP_VERSION, "cookies": bool(cfg.cookies_file and cfg.cookies_file.is_file())}
+        return {"ok": True, "yt_dlp": YT_DLP_VERSION, "cookies": cfg.cookies_state()}
 
     @app.post("/v1/fetch")
     async def fetch(request: Request):
@@ -65,7 +65,8 @@ def create_app(cfg: Config | None = None, fetcher: Fetcher = fetch_video) -> Fas
         try:
             video = await fetcher(url, cfg)
         except FetchError as e:
-            event("fetch.failed", url=url, error=e.code, detail=e.detail, ms=round((time.monotonic() - started) * 1000))
+            ms = round((time.monotonic() - started) * 1000)
+            event("fetch.failed", url=url, error=e.code, detail=e.detail, ytdlp=e.private or None, ms=ms)
             return error(e)
         except Exception as e:  # never leak a traceback to the caller
             log.exception("fetch.crashed")

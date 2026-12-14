@@ -22,5 +22,13 @@ elif url.endswith("/gone/"):
     sys.exit("ERROR: [Instagram] abc: HTTP Error 404: Not Found")
 elif url.endswith("/slow/"):
     time.sleep(10)
+elif url.endswith("/slow-child/"):
+    # like yt-dlp starting ffmpeg: a child that would outlive a plain kill
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    (out.parent.parent / "child.pid").write_text(str(child.pid))
+    time.sleep(10)
+elif url.endswith("/leaky/"):
+    sys.exit(".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\t123456%3AabcDEF\nERROR: bad cookie row sessionid=123456%3AabcDEFghiJKLmnoPQR")
 else:
     sys.exit("ERROR: something odd")

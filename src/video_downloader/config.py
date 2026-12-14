@@ -32,6 +32,17 @@ class Config:
     #: The yt-dlp command; tests swap in a fake.
     ytdlp_cmd: tuple[str, ...] = field(default_factory=lambda: (sys.executable, "-m", "yt_dlp"))
 
+    def cookies_state(self) -> str:
+        """ok, missing or unreadable (wrong owner or mode for the container's user)."""
+        if not self.cookies_file:
+            return "missing"
+        try:
+            if not self.cookies_file.is_file():
+                return "missing"
+        except OSError:  # can't even look into the folder
+            return "unreadable"
+        return "ok" if os.access(self.cookies_file, os.R_OK) else "unreadable"
+
     def __post_init__(self) -> None:
         if len(self.token) < MIN_TOKEN_LENGTH:
             raise ValueError(f"DOWNLOADER_TOKEN must be at least {MIN_TOKEN_LENGTH} characters")

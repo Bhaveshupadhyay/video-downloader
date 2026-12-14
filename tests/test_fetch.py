@@ -1,10 +1,12 @@
 import asyncio
 import dataclasses
+import os
+import time
 
 import pytest
 
 from video_downloader.config import Config
-from video_downloader.fetch import FetchError, check_url, classify, command, fetch_video
+from video_downloader.fetch import FetchError, check_url, classify, command, fetch_video, redact
 
 R = "https://www.instagram.com/reel"
 
@@ -105,3 +107,49 @@ def test_config_needs_a_long_token():
         Config(token="short")
     c = Config.from_env({"DOWNLOADER_TOKEN": "x" * 32, "ALLOWED_HOSTS": " Instagram.com, .youtube.com ", "COOKIES_FILE": "/nope"})
     assert c.allowed_hosts == ("instagram.com", "youtube.com") and str(c.cookies_file) == "/nope"
+
+
+def test_never_sends_yt_dlp_output_back_and_redacts_the_log_copy(cfg):
+    with pytest.raises(FetchError) as e:
+        run(f"{R}/leaky/", cfg)
+    assert "sessionid" not in e.value.detail and "abcDEF" not in e.value.detail
+    assert "abcDEF" not in e.value.private and "123456" not in e.value.private
+    assert "bad cookie row" in e.value.private
+
+
+def test_redact_drops_cookie_rows_and_tokens():
+    text = ".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tzzz\nERROR: token AAAAAAAAAAAAAAAAAAAAAAAA failed"
+    assert redact(text) == "ERROR: token [redacted] failed"
+
+
+def test_timeout_kills_the_whole_process_group(cfg, tmp_path):
+    with pytest.raises(FetchError):
+        run(f"{R}/slow-child/", dataclasses.replace(cfg, timeout_s=1.5))
+    pid = int((tmp_path / "child.pid").read_text())
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("the child of yt-dlp survived the timeout")
+
+
+def test_unreadable_cookies_are_reported_and_skipped(cfg, tmp_path):
+    jar = tmp_path / "jar"
+    jar.mkdir()
+    (jar / "cookies.txt").write_text("x")
+    (jar / "cookies.txt").chmod(0)
+    c = dataclasses.replace(cfg, cookies_file=jar / "cookies.txt")
+    try:
+        if os.access(jar / "cookies.txt", os.R_OK):
+            pytest.skip("running as root")
+        assert c.cookies_state() == "unreadable"
+        with pytest.raises(FetchError) as e:  # downloads without cookies instead of crashing
+            run(f"{R}/needs-cookies/", c)
+        assert e.value.code == "login_required"
+    finally:
+        (jar / "cookies.txt").chmod(0o600)
+    assert c.cookies_state() == "ok"
+    assert dataclasses.replace(cfg, cookies_file=None).cookies_state() == "missing"

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
+import re
 import shutil
+import signal
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -16,14 +20,36 @@ FORMAT = "b[ext=mp4][vcodec!=none][acodec!=none]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba
 MIME = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mkv": "video/x-matroska"}
 
 
+log = logging.getLogger("video_downloader")
+
+
 @dataclass
 class FetchError(Exception):
-    """A failure the API reports as {"error": code, "retryable": ...}."""
+    """A failure the API reports as {"error": code, "retryable": ..., "detail": ...}.
+
+    `detail` is ours and safe to send back. `private` is yt-dlp's own output,
+    redacted, for the server log only: it can quote the cookies file.
+    """
 
     code: str
     status: int
     retryable: bool
     detail: str = ""
+    private: str = field(default="", repr=False)
+
+
+#: Instagram cookie names, and anything that looks like a token or session id.
+_SECRET = re.compile(
+    r"\b(sessionid|csrftoken|ds_user_id|ig_did|ig_nrcb|datr|mid|rur|shbid|shbts|www-claim)\S*"
+    r"|[A-Za-z0-9%:_\-]{20,}",
+    re.IGNORECASE,
+)
+
+
+def redact(text: str) -> str:
+    """yt-dlp's last lines without cookie rows (tab-separated) or token-like strings."""
+    lines = [ln for ln in text.strip().splitlines() if "\t" not in ln][-3:]
+    return _SECRET.sub("[redacted]", " | ".join(lines))[:300]
 
 
 @dataclass
@@ -53,18 +79,22 @@ def check_url(url: str, cfg: Config) -> str:
 
 
 def classify(stderr: str) -> FetchError:
-    """Turn yt-dlp's error output into an API error."""
+    """Turn yt-dlp's error output into an API error. Never sends its text back."""
     s = stderr.lower()
-    tail = stderr.strip().splitlines()[-1][:300] if stderr.strip() else ""
+    private = redact(stderr)
+
+    def err(code: str, status: int, retryable: bool, detail: str) -> FetchError:
+        return FetchError(code, status, retryable, detail, private)
+
     if "larger than max-filesize" in s:
-        return FetchError("too_large", 413, False, tail)
+        return err("too_large", 413, False, "the video is over the size limit")
     # Instagram's "rate-limit reached or login required" means the cookies are missing or expired.
     if "login required" in s or "--cookies" in s or "log in" in s or "checkpoint" in s:
-        return FetchError("login_required", 503, True, tail)
+        return err("login_required", 503, True, "Instagram wants a login: refresh secrets/cookies.txt")
     if "http error 429" in s or "too many requests" in s:
-        return FetchError("rate_limited", 429, True, tail)
+        return err("rate_limited", 429, True, "the site is rate-limiting this server")
     if "unsupported url" in s:
-        return FetchError("bad_url", 400, False, tail)
+        return err("bad_url", 400, False, "yt-dlp doesn't support this URL")
     if (
         "http error 404" in s
         or "http error 410" in s
@@ -73,8 +103,8 @@ def classify(stderr: str) -> FetchError:
         or "private" in s
         or "does not exist" in s
     ):
-        return FetchError("not_found", 404, False, tail)
-    return FetchError("download_failed", 502, True, tail)
+        return err("not_found", 404, False, "the video is gone, private or unavailable")
+    return err("download_failed", 502, True, "yt-dlp failed; see the server log")
 
 
 def command(url: str, cfg: Config, out_dir: Path, cookies: Path | None) -> list[str]:
@@ -103,26 +133,32 @@ async def fetch_video(url: str, cfg: Config) -> Video:
     folder = Path(tempfile.mkdtemp(prefix="dl-", dir=cfg.work_dir))
     try:
         cookies = None
-        if cfg.cookies_file and cfg.cookies_file.is_file():
+        state = cfg.cookies_state()
+        if state == "ok":
             # yt-dlp writes the jar back on exit; give it a copy, the original is mounted read-only.
             cookies = folder / "cookies.txt"
             shutil.copyfile(cfg.cookies_file, cookies)
+        elif state == "unreadable":
+            log.warning("cookies file %s can't be read by uid %s: downloading without it", cfg.cookies_file, os.getuid())
         proc = await asyncio.create_subprocess_exec(
             *command(url, cfg, folder, cookies),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,  # its own process group, so ffmpeg dies with it
         )
         try:
             _, err = await asyncio.wait_for(proc.communicate(), cfg.timeout_s)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await _kill_group(proc)
             raise FetchError("timeout", 504, True, f"yt-dlp took over {cfg.timeout_s:g}s") from None
+        except BaseException:  # the request was cancelled
+            await _kill_group(proc)
+            raise
         stderr = err.decode("utf-8", "replace")
 
         files = [p for p in folder.glob("video.*") if p.suffix in MIME]
         if proc.returncode != 0 or not files:
-            raise classify(stderr) if stderr.strip() else FetchError("download_failed", 502, True, f"exit {proc.returncode}, no file")
+            raise classify(stderr) if stderr.strip() else FetchError("download_failed", 502, True, f"yt-dlp exited {proc.returncode} with no file")
         path = files[0]
         size = path.stat().st_size
         if size > cfg.max_bytes:  # a merged file can end up over the limit
@@ -131,3 +167,12 @@ async def fetch_video(url: str, cfg: Config) -> Video:
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
         raise
+
+
+async def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    """Kill yt-dlp and everything it started (ffmpeg), then reap yt-dlp."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    await proc.wait()
